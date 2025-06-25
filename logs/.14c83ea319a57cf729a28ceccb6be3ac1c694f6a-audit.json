@@ -1,0 +1,15 @@
+{
+    "keep": {
+        "days": true,
+        "amount": 14
+    },
+    "auditLog": "d:\\work\\cursor_openAI\\Cursor-To-OpenAI\\cursorAPI (2)\\logs\\.14c83ea319a57cf729a28ceccb6be3ac1c694f6a-audit.json",
+    "files": [
+        {
+            "date": 1747361652862,
+            "name": "d:\\work\\cursor_openAI\\Cursor-To-OpenAI\\cursorAPI (2)\\logs\\mcp-puppeteer-2025-05-16.log",
+            "hash": "e95ee33f37b20dd545229af94d13726bba4df10e824469352ee7ac81768473c8"
+        }
+    ],
+    "hashType": "sha256"
+}
