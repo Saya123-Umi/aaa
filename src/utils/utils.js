@@ -5,7 +5,7 @@ const { v4: uuidv4 } = require('uuid');
 const $root = require('../proto/message.js');
 const sharp = require('sharp'); // 引入 sharp
 
-async function generateCursorBody(messages, modelName) { // 改为 async 函数
+async function generateCursorBody(messages, modelName, deviceInfo = null) { // 改为 async 函数，添加 deviceInfo 参数
 
   const instruction = messages
     .filter(msg => msg.role === 'system')
@@ -157,7 +157,8 @@ async function generateCursorBody(messages, modelName) { // 改为 async 函数
       unknown19: 1,
       //unknown22: 1,
       conversationId: uuidv4(),
-      metadata: {
+      metadata: deviceInfo ? deviceInfo.metadata : {
+        // 如果没有提供 deviceInfo，使用默认值作为后备
         os: "win32",
         arch: "x64",
         version: "10.0.22631",

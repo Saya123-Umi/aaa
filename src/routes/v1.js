@@ -6,6 +6,7 @@ const $root = require('../proto/message.js');
 const { v4: uuidv4, v5: uuidv5 } = require('uuid');
 const { generateCursorBody, chunkToUtf8String, generateHashed64Hex, generateCursorChecksum } = require('../utils/utils.js');
 const keyManager = require('../utils/keyManager.js');
+const { generateRandomDevice, generateConsistentDevice } = require('../utils/deviceGenerator.js');
 const { spawn } = require('child_process');
 const path = require('path');
 const admin = require('../models/admin');
@@ -143,26 +144,70 @@ router.post("/api-keys", async (req, res) => {
 });
 
 // 获取所有API Keys
-router.get("/api-keys", async (req, res) => {
+router.get('/api-keys', (req, res) => {
   try {
-    console.log('收到获取API Keys请求');
     const apiKeys = keyManager.getAllApiKeys();
-    console.log('获取到的API Keys:', apiKeys);
+    const keysWithCookies = {};
+    const apiKeysArray = [];
     
-    const result = {
-      success: true,
-      apiKeys: apiKeys.map(apiKey => ({
+    for (const apiKey of apiKeys) {
+      const cookies = keyManager.getAllCookiesForApiKey(apiKey);
+      keysWithCookies[apiKey] = cookies;
+      
+      // 为前端准备数组格式的数据
+      apiKeysArray.push({
         key: apiKey,
-        cookieCount: keyManager.getAllCookiesForApiKey(apiKey).length,
-      })),
-    };
-    console.log('返回结果:', result);
+        cookieCount: cookies.length,
+        cookies: cookies
+      });
+    }
     
-    return res.json(result);
+    return res.json({
+      success: true,
+      data: keysWithCookies,  // 保持向后兼容
+      apiKeys: apiKeysArray   // 新增数组格式供前端使用
+    });
   } catch (error) {
     console.error('获取API Keys失败:', error);
     return res.status(500).json({
-      error: 'Internal server error',
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+// 重新加载API Keys（从文件重新读取）
+router.post('/api-keys/reload', (req, res) => {
+  try {
+    console.log('正在重新加载API Keys...');
+    
+    // 重新从文件加载API Keys
+    const loaded = keyManager.loadApiKeysFromFile();
+    
+    // 重新加载无效cookies
+    keyManager.loadInvalidCookiesFromFile();
+    
+    // 获取加载后的统计信息
+    const apiKeys = keyManager.getAllApiKeys();
+    let totalCookies = 0;
+    for (const apiKey of apiKeys) {
+      totalCookies += keyManager.getAllCookiesForApiKey(apiKey).length;
+    }
+    
+    console.log(`重新加载完成: ${apiKeys.length} 个API Key，${totalCookies} 个Cookie`);
+    
+    return res.json({
+      success: true,
+      message: `成功重新加载 ${apiKeys.length} 个API Key，共 ${totalCookies} 个Cookie`,
+      data: {
+        apiKeyCount: apiKeys.length,
+        totalCookies: totalCookies
+      }
+    });
+  } catch (error) {
+    console.error('重新加载API Keys失败:', error);
+    return res.status(500).json({
+      success: false,
       message: error.message
     });
   }
@@ -281,10 +326,9 @@ router.get("/models", async (req, res) => {
     const checksum = req.headers['x-cursor-checksum'] 
       ?? process.env['x-cursor-checksum'] 
       ?? generateCursorChecksum(authToken.trim());
-    //const cursorClientVersion = "0.45.11"
-    //const cursorClientVersion = "0.48.7";
-    //const cursorClientVersion = "0.49.6";
-    const cursorClientVersion = "0.50.4";
+    
+    // 生成随机设备信息
+    const deviceInfo = generateRandomDevice();
 
     const availableModelsResponse = await fetch("https://api2.cursor.sh/aiserver.v1.AiService/AvailableModels", {
       method: 'POST',
@@ -293,11 +337,11 @@ router.get("/models", async (req, res) => {
         'authorization': `Bearer ${authToken}`,
         'connect-protocol-version': '1',
         'content-type': 'application/proto',
-        'user-agent': 'connect-es/1.6.1',
+        'user-agent': deviceInfo.userAgent,
         'x-cursor-checksum': checksum,
-        'x-cursor-client-version': cursorClientVersion,
+        'x-cursor-client-version': deviceInfo.cursorVersion,
         'x-cursor-config-version': uuidv4(),
-        'x-cursor-timezone': 'Asia/Shanghai',
+        'x-cursor-timezone': deviceInfo.timezone,
         'x-ghost-mode': 'true',
         'x-cursor-usage-pricing': 'true', // 尝试添加Usage-based pricing请求头
         'Host': 'api2.cursor.sh',
@@ -347,6 +391,27 @@ router.post('/chat/completions', async (req, res) => {
     // 打印正在调用的模型
     console.log(`\n===== 开始调用模型: ${model}, 流式模式: ${stream} =====`);
     
+    // 打印收到的完整提问文本
+    console.log('\n===== 收到的提问内容 =====');
+    messages.forEach((msg, index) => {
+      console.log(`\n[消息 ${index + 1}] 角色: ${msg.role}`);
+      if (Array.isArray(msg.content)) {
+        msg.content.forEach((item, itemIndex) => {
+          if (item.type === 'text') {
+            console.log(`  [文本 ${itemIndex + 1}]: ${item.text}`);
+          } else if (item.type === 'image_url') {
+            const imageInfo = item.image_url?.url?.substring(0, 100) || 'N/A';
+            console.log(`  [图片 ${itemIndex + 1}]: ${imageInfo}...`);
+          } else {
+            console.log(`  [其他类型 ${itemIndex + 1}]: ${JSON.stringify(item).substring(0, 100)}...`);
+          }
+        });
+      } else {
+        console.log(`  内容: ${msg.content}`);
+      }
+    });
+    console.log('\n===== 提问内容结束 =====\n');
+    
     // 添加自动重试逻辑的变量
     let allCookiesForKey = keyManager.getAllCookiesForApiKey(bearerToken);
     let triedCookies = new Set(); // 用于跟踪已尝试过的Cookie
@@ -360,8 +425,12 @@ router.post('/chat/completions', async (req, res) => {
       });
     }
     
+    // 为整个请求生成一次设备信息（在重试循环外部）
+    const mainDeviceInfo = generateRandomDevice();
+    
     // 准备请求体（只需要执行一次）
-    const cursorBody = await generateCursorBody(messages, model);
+    // 传递设备信息给 generateCursorBody
+    const cursorBody = await generateCursorBody(messages, model, mainDeviceInfo);
     
     // 添加代理支持
     const dispatcher = config.proxy && config.proxy.enabled
@@ -405,9 +474,11 @@ router.post('/chat/completions', async (req, res) => {
 
         const sessionid = uuidv5(authToken, uuidv5.DNS);
         const clientKey = generateHashed64Hex(authToken)
-        //const cursorClientVersion = "0.48.7";
-        //const cursorClientVersion = "0.49.6";
-        const cursorClientVersion = "0.50.4";
+        
+        // 为每个请求生成随机设备信息（或使用一致性设备信息）
+        // 使用 generateConsistentDevice 可以让同一个 token 使用相同的设备信息
+        // 使用 generateRandomDevice 则每次都完全随机
+        const deviceInfo = generateRandomDevice();  // 或者使用 generateConsistentDevice(authToken)
         
         // Request the AvailableModels before StreamChat.
         const availableModelsResponse = await fetch("https://api2.cursor.sh/aiserver.v1.AiService/AvailableModels", {
@@ -417,12 +488,12 @@ router.post('/chat/completions', async (req, res) => {
             'authorization': `Bearer ${authToken}`,
             'connect-protocol-version': '1',
             'content-type': 'application/proto',
-            'user-agent': 'connect-es/1.6.1',
+            'user-agent': deviceInfo.userAgent,
             'x-amzn-trace-id': `Root=${uuidv4()}`,
             'x-client-key': clientKey,
             'x-cursor-checksum': checksum,
-            'x-cursor-client-version': cursorClientVersion,
-            'x-cursor-timezone': 'Asia/Shanghai',
+            'x-cursor-client-version': deviceInfo.cursorVersion,
+            'x-cursor-timezone': deviceInfo.timezone,
             'x-ghost-mode': 'true',
             "x-request-id": uuidv4(),
             "x-session-id": sessionid,
@@ -440,13 +511,13 @@ router.post('/chat/completions', async (req, res) => {
             'connect-content-encoding': 'gzip',
             'connect-protocol-version': '1',
             'content-type': 'application/connect+proto',
-            'user-agent': 'connect-es/1.6.1',
+            'user-agent': deviceInfo.userAgent,
             'x-amzn-trace-id': `Root=${uuidv4()}`,
             'x-client-key': clientKey,
             'x-cursor-checksum': checksum,
-            'x-cursor-client-version': cursorClientVersion,
+            'x-cursor-client-version': deviceInfo.cursorVersion,
             'x-cursor-config-version': uuidv4(),
-            'x-cursor-timezone': 'Asia/Shanghai',
+            'x-cursor-timezone': deviceInfo.timezone,
             'x-ghost-mode': 'true',
             'x-request-id': uuidv4(),
             'x-session-id': sessionid,
@@ -1119,14 +1190,24 @@ function handleCursorError(errorStr, bearerToken, originalAuthToken) {
     console.error('检测到额度用尽cookie:', originalAuthToken);
     message = `错误：Cookie使用额度已用完，请更换Cookie或等待刷新。\n\n详细信息：${errorStr}`;
     shouldRemoveCookie = true;
+  } else if (errorStr.includes('resource_exhausted') || errorStr.includes('ERROR_RATE_LIMITED_CHANGEABLE') || errorStr.includes('You\'ve hit your usage limit')) {
+    // 处理 resource_exhausted 错误（使用额度耗尽）
+    console.error('检测到使用额度耗尽错误，Cookie额度已用完:', originalAuthToken);
+    message = `错误：Cookie的使用额度已耗尽，将自动移除并尝试下一个Cookie。\n\n详细信息：${errorStr}`;
+    shouldRemoveCookie = true;
   } else if (errorStr.includes('User is unauthorized')) {
     console.error('检测到未授权cookie:', originalAuthToken);
     message = `错误：Cookie已被封禁或失效，请更换Cookie。\n\n详细信息：${errorStr}`;
     shouldRemoveCookie = true;
-  } else if (errorStr.includes('suspicious activity checks')) {
-    console.error('检测到IP黑名单:', originalAuthToken);
-    message = `错误：IP可能被列入黑名单，请尝试更换网络环境或使用代理。\n\n详细信息：${errorStr}`;
-    shouldRemoveCookie = false;
+  } else if (errorStr.includes('unauthenticated') || errorStr.includes('ERROR_UNAUTHORIZED') || errorStr.includes('Unauthorized request')) {
+    // 处理 unauthenticated 和 ERROR_UNAUTHORIZED 错误
+    console.error('检测到认证失败cookie:', originalAuthToken);
+    message = `错误：Cookie认证失败，可能已被封禁或失效，将自动移除并尝试下一个Cookie。\n\n详细信息：${errorStr}`;
+    shouldRemoveCookie = true;
+  } else if (errorStr.includes('suspicious activity checks') || errorStr.includes('suspicious activity from your account')) {
+    console.error('检测到可疑活动错误，Cookie被封禁:', originalAuthToken);
+    message = `错误：Cookie因检测到可疑活动被封禁，将自动移除并尝试下一个Cookie。\n\n详细信息：${errorStr}`;
+    shouldRemoveCookie = true;
   } else if (errorStr.includes('Too many computers')) {
     console.error('检测到账户暂时被封禁:', originalAuthToken);
     message = `错误：账户因在多台设备登录而暂时被封禁，请稍后再试或更换账户。\n\n详细信息：${errorStr}`;

@@ -22,6 +22,37 @@ const authMiddleware = require('./middleware/auth');
 console.log('初始化API Keys...');
 keyManager.initializeApiKeys();
 
+// 监听api_keys.json文件变化，自动重新加载
+const apiKeysFile = path.join(__dirname, '../data/api_keys.json');
+const fs = require('fs');
+let reloadTimeout = null;
+
+fs.watch(apiKeysFile, (eventType, filename) => {
+    if (eventType === 'change') {
+        // 使用防抖，避免频繁重新加载
+        clearTimeout(reloadTimeout);
+        reloadTimeout = setTimeout(() => {
+            console.log('检测到api_keys.json文件变化，正在重新加载...');
+            try {
+                // 重新加载API Keys
+                keyManager.loadApiKeysFromFile();
+                keyManager.loadInvalidCookiesFromFile();
+                
+                // 统计信息
+                const apiKeys = keyManager.getAllApiKeys();
+                let totalCookies = 0;
+                for (const apiKey of apiKeys) {
+                    totalCookies += keyManager.getAllCookiesForApiKey(apiKey).length;
+                }
+                
+                console.log(`自动重新加载成功: ${apiKeys.length} 个API Key，${totalCookies} 个Cookie`);
+            } catch (error) {
+                console.error('自动重新加载失败:', error);
+            }
+        }, 1000); // 等待1秒后再重新加载，避免文件还在写入中
+    }
+});
+
 // 输出最终的API Keys配置
 console.log('最终API Keys配置:', JSON.stringify(keyManager.getAllApiKeys().reduce((obj, key) => {
   obj[key] = keyManager.getAllCookiesForApiKey(key);
